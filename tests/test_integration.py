@@ -264,3 +264,45 @@ def test_read_null_value_roundtrip(td):
     clean = td.read(series_ids=[2], retention="medium").sort("valid_time")
     assert clean["value"].to_list() == [0.0, 1.0, 2.0]
     assert clean["value"].dtype == pl.Float64
+
+
+def test_bucketed_read_skips_retracted_values(td):
+    """A retraction (NaN written later for an existing point) drops the point
+    from bucket means instead of poisoning the whole bucket with NaN, in both
+    the single-pass and the version-deduplicating aggregate."""
+    # FLAT: 4 hourly points 0..3, then retract the point at BASE_VT + 1h.
+    td.write(_flat_df(series_id=1, n=4), retention="medium", knowledge_time=KT_1)
+    tombstone = pl.DataFrame(
+        {
+            "series_id": [1],
+            "valid_time": pl.Series([BASE_VT + timedelta(hours=1)]).cast(pl.Datetime("us", "UTC")),
+            "value": [None],
+        }
+    ).with_columns(pl.col("value").cast(pl.Float64))
+    td.write(tombstone, retention="medium", knowledge_time=KT_2)
+    day = 24 * 3_600 * 1_000_000
+    for dedup in (False, True):
+        got = td.read(series_ids=[1], retention="medium", bucket_us=day, bucket_dedup=dedup)
+        # dedup=False averages every stored row (0, 1, 2, 3, and the NaN is
+        # skipped); dedup=True resolves per valid_time first (0, retracted, 2, 3).
+        expected = 1.5 if not dedup else 5 / 3
+        assert got["value"].to_list() == pytest.approx([expected]), dedup
+
+    # OVERLAPPING: the retraction sits at the retracted version's own
+    # knowledge_time with a later change_time; the dedup aggregate must
+    # honour that change_time, exactly like the exact read does.
+    td.write(_flat_df(series_id=2, n=2), retention="medium", knowledge_time=KT_1)
+    later = _flat_df(series_id=2, n=2).with_columns((pl.col("value") + 10).alias("value"))
+    td.write(later, retention="medium", knowledge_time=KT_2)
+    retract = pl.DataFrame(
+        {
+            "series_id": [2],
+            "valid_time": pl.Series([BASE_VT]).cast(pl.Datetime("us", "UTC")),
+            "value": [None],
+        }
+    ).with_columns(pl.col("value").cast(pl.Float64))
+    td.write(retract, retention="medium", knowledge_time=KT_2)
+    exact = td.read(series_ids=[2], retention="medium").sort("valid_time")
+    assert exact["value"].to_list() == [None, 11.0]
+    bucketed = td.read(series_ids=[2], retention="medium", bucket_us=day, bucket_dedup=True)
+    assert bucketed["value"].to_list() == pytest.approx([11.0])

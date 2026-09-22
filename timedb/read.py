@@ -370,22 +370,29 @@ def _read_latest_bucketed(
     single-pass aggregate: no per-valid_time argMax state for millions of
     groups, which measures ~10x faster on tens of millions of rows.
     ``bucket_us`` is code-supplied (never user text), inlined as an integer.
+
+    A NaN value is a retraction (the point was deleted after the fact), so the
+    bucket mean skips it: ``avgIf`` over the non-NaN values. A bucket whose
+    every value is retracted comes back NaN, which ``_fetch`` masks to null.
     """
     bucket_us = int(bucket_us)
     if bucket_us <= 0:
         raise ValueError("bucket_us must be a positive number of microseconds")
     bucket = f"toStartOfInterval(valid_time, INTERVAL {bucket_us} MICROSECOND)"
+    mean = "avgIf(value, NOT isNaN(value)) AS value"
     if dedup_versions:
-        # argMax by knowledge_time alone (no change_time tie-break): the
-        # change_time column never has to be read, which measures ~2x faster
-        # on tens of millions of rows. Corrections within one knowledge_time
-        # are therefore resolved arbitrarily here — irrelevant at bucket-mean
-        # granularity; exact reads keep the full tuple semantics.
+        # The same tuple-argMax as the exact read: a retraction is written at
+        # the retracted version's knowledge_time with a later change_time, so
+        # resolving by knowledge_time alone would surface the deleted value
+        # again here (argMax keeps the first of equal keys) while the exact
+        # read hides it. Reading change_time costs ~2x on tens of millions of
+        # versioned rows; a versioned series that large is rare, and the two
+        # views agreeing matters more.
         sql = f"""
         {cte}
-        SELECT series_id, {bucket} AS valid_time, avg(value) AS value
+        SELECT series_id, {bucket} AS valid_time, {mean}
         FROM (
-            SELECT series_id, valid_time, argMax(value, knowledge_time) AS value
+            SELECT series_id, valid_time, argMax(value, (knowledge_time, change_time)) AS value
             FROM series_values
             {where}
             GROUP BY series_id, valid_time
@@ -396,7 +403,7 @@ def _read_latest_bucketed(
     else:
         sql = f"""
         {cte}
-        SELECT series_id, {bucket} AS valid_time, avg(value) AS value
+        SELECT series_id, {bucket} AS valid_time, {mean}
         FROM series_values
         {where}
         GROUP BY series_id, valid_time
