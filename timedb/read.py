@@ -680,3 +680,141 @@ def read_relative(
 
     assert isinstance(result, pl.DataFrame)
     return result
+
+
+# ---- Fleet-level aggregates -----------------------------------------------
+# Cheap per-series aggregates over many series in one query: the reads a
+# catalog, a "now" panel or a freshness monitor needs, without shipping
+# values. All honour the knowledge bound (``end_known``) so they can answer
+# "as of" questions too.
+
+
+def _utc_dt(value):
+    if value is not None and getattr(value, "tzinfo", None) is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+def series_extents(
+    ch_client,
+    series_ids: Sequence[int],
+    *,
+    start_valid: datetime | None = None,
+    end_valid: datetime | None = None,
+    end_known: datetime | None = None,
+) -> dict[int, dict]:
+    """Per series: ``{first, last, last_knowledge_time, last_change_time,
+    rows, points}`` over the window. ``rows`` counts stored rows (every
+    version and correction), ``points`` distinct valid_times (approximate,
+    ``uniq``). Series with no rows in the window are absent."""
+    if not series_ids:
+        return {}
+    where, params = _where(
+        series_ids=series_ids, retention=None, start_valid=start_valid, end_valid=end_valid, end_known=end_known
+    )
+    sql = f"""
+    SELECT series_id, min(valid_time), max(valid_time), max(knowledge_time), max(change_time), count(), uniq(valid_time)
+    FROM series_values
+    {where}
+    GROUP BY series_id
+    """
+    out: dict[int, dict] = {}
+    for sid, first, last, last_kt, last_ct, rows, points in ch_client.query(sql, parameters=params).result_rows:
+        out[int(sid)] = {
+            "first": _utc_dt(first),
+            "last": _utc_dt(last),
+            "last_knowledge_time": _utc_dt(last_kt),
+            "last_change_time": _utc_dt(last_ct),
+            "rows": int(rows),
+            "points": int(points),
+        }
+    return out
+
+
+def latest_points(
+    ch_client,
+    series_ids: Sequence[int],
+    *,
+    end_valid: datetime | None = None,
+    end_known: datetime | None = None,
+) -> dict[int, tuple[datetime, float | None]]:
+    """The resolved value at each series' latest valid_time (at or before
+    ``end_valid``, known before ``end_known``): ``{series_id: (valid_time,
+    value)}``. A retracted latest point reads as ``None``; callers that want
+    the latest *real* value read a short window before it.
+
+    Two index-friendly queries: the per-series max valid_time (a primary-key
+    aggregate), then the resolve of exactly those ``(series_id, valid_time)``
+    pairs, so a 1 Hz series costs the same as an hourly one."""
+    if not series_ids:
+        return {}
+    where, params = _where(series_ids=series_ids, retention=None, end_valid=end_valid, end_known=end_known)
+    last = ch_client.query(
+        f"SELECT series_id, max(valid_time) FROM series_values {where} GROUP BY series_id", parameters=params
+    ).result_rows
+    if not last:
+        return {}
+    pairs = [(int(sid), _utc_dt(vt)) for sid, vt in last]
+    params = {**params, "pairs": pairs}
+    known = " AND knowledge_time < {end_known:DateTime64(6, 'UTC')}" if end_known is not None else ""
+    sql = f"""
+    SELECT series_id, valid_time, argMax(value, (knowledge_time, change_time)) AS value
+    FROM series_values
+    WHERE (series_id, valid_time) IN {{pairs:Array(Tuple(UInt64, DateTime64(6, 'UTC')))}}{known}
+    GROUP BY series_id, valid_time
+    """
+    out: dict[int, tuple[datetime, float | None]] = {}
+    for sid, vt, value in ch_client.query(sql, parameters=params).result_rows:
+        v = None if value is None or (isinstance(value, float) and value != value) else float(value)
+        out[int(sid)] = (_utc_dt(vt), v)
+    return out
+
+
+def bucketed_stats(
+    ch_client,
+    series_ids: Sequence[int],
+    *,
+    start_valid: datetime,
+    end_valid: datetime,
+    bucket_us: int,
+    end_known: datetime | None = None,
+) -> dict[int, list[dict]]:
+    """Per series, per time bucket of the resolved view: ``{bucket, count,
+    min, max, mean, first, last}``, oldest bucket first. Retracted points are
+    not counted. Buckets with no points are absent, which is what a coverage
+    or freshness check wants to know."""
+    if not series_ids:
+        return {}
+    bucket_us = int(bucket_us)
+    if bucket_us <= 0:
+        raise ValueError("bucket_us must be a positive number of microseconds")
+    where, params = _where(
+        series_ids=series_ids, retention=None, start_valid=start_valid, end_valid=end_valid, end_known=end_known
+    )
+    sql = f"""
+    SELECT series_id, toStartOfInterval(valid_time, INTERVAL {bucket_us} MICROSECOND) AS bucket,
+           count(), min(value), max(value), avg(value), argMin(value, valid_time), argMax(value, valid_time)
+    FROM (
+        SELECT series_id, valid_time, argMax(value, (knowledge_time, change_time)) AS value
+        FROM series_values
+        {where}
+        GROUP BY series_id, valid_time
+        HAVING NOT isNaN(value)
+    )
+    GROUP BY series_id, bucket
+    ORDER BY series_id, bucket
+    """
+    out: dict[int, list[dict]] = {}
+    for sid, bucket, count, vmin, vmax, mean, first, last in ch_client.query(sql, parameters=params).result_rows:
+        out.setdefault(int(sid), []).append(
+            {
+                "bucket": _utc_dt(bucket),
+                "count": int(count),
+                "min": float(vmin),
+                "max": float(vmax),
+                "mean": float(mean),
+                "first": float(first),
+                "last": float(last),
+            }
+        )
+    return out

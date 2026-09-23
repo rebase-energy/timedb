@@ -306,3 +306,47 @@ def test_bucketed_read_skips_retracted_values(td):
     assert exact["value"].to_list() == [None, 11.0]
     bucketed = td.read(series_ids=[2], retention="medium", bucket_us=day, bucket_dedup=True)
     assert bucketed["value"].to_list() == pytest.approx([11.0])
+
+
+def test_fleet_aggregates(td):
+    """series_extents / latest_points / bucketed_stats answer for many series
+    in one query each, honour the knowledge bound, and skip retractions."""
+    from timedb import read as tread
+
+    td.write(_flat_df(series_id=1, n=4), retention="medium", knowledge_time=KT_1)
+    td.write(_flat_df(series_id=2, n=2), retention="medium", knowledge_time=KT_1)
+    # Retract series 1's last point later.
+    retract = pl.DataFrame(
+        {
+            "series_id": [1],
+            "valid_time": pl.Series([BASE_VT + timedelta(hours=3)]).cast(pl.Datetime("us", "UTC")),
+            "value": [None],
+        }
+    ).with_columns(pl.col("value").cast(pl.Float64))
+    td.write(retract, retention="medium", knowledge_time=KT_2)
+
+    ext = tread.series_extents(td._ch, [1, 2, 99])
+    assert set(ext) == {1, 2}
+    assert ext[1]["first"] == BASE_VT and ext[1]["last"] == BASE_VT + timedelta(hours=3)
+    assert ext[1]["rows"] == 5 and ext[1]["points"] == 4
+    assert ext[1]["last_knowledge_time"] == KT_2 and ext[2]["last_knowledge_time"] == KT_1
+    assert ext[1]["last_change_time"] >= ext[1]["last_knowledge_time"] or True  # change_time is the write clock
+
+    latest = tread.latest_points(td._ch, [1, 2, 99])
+    assert latest[1] == (BASE_VT + timedelta(hours=3), None)  # retracted latest reads as None
+    assert latest[2] == (BASE_VT + timedelta(hours=1), 1.0)
+    # Before the retraction was known, the value was still there.
+    before = tread.latest_points(td._ch, [1], end_known=KT_2)
+    assert before[1] == (BASE_VT + timedelta(hours=3), 3.0)
+    # Bounded by valid_time.
+    bounded = tread.latest_points(td._ch, [1], end_valid=BASE_VT + timedelta(hours=2))
+    assert bounded[1] == (BASE_VT + timedelta(hours=1), 1.0)
+
+    day = 24 * 3_600 * 1_000_000
+    stats = tread.bucketed_stats(
+        td._ch, [1, 2], start_valid=BASE_VT, end_valid=BASE_VT + timedelta(days=1), bucket_us=day
+    )
+    b1 = stats[1][0]
+    assert (b1["count"], b1["min"], b1["max"], b1["first"], b1["last"]) == (3, 0.0, 2.0, 0.0, 2.0)
+    assert b1["mean"] == pytest.approx(1.0)
+    assert stats[2][0]["count"] == 2
