@@ -101,6 +101,19 @@ class TimeDBClient:
         for name in _CH_TABLES:
             self._ch.command(f"DROP TABLE IF EXISTS {name}")
 
+    def delete_series(self, series_ids: Sequence[int]) -> None:
+        """Remove every stored row of the given series, values and run
+        mapping alike (a lightweight ``DELETE``, applied at the next merge).
+        The one operation that takes rows out of the store: a series whose
+        declaration is going away, not a point (which is a retraction)."""
+        ids = [int(i) for i in series_ids]
+        if not ids:
+            return
+        for table in _CH_TABLES:
+            self._ch.command(
+                f"DELETE FROM {table} WHERE series_id IN {{ids:Array(UInt64)}}", parameters={"ids": ids}
+            )
+
     def write(
         self,
         df: pd.DataFrame | pl.DataFrame,
