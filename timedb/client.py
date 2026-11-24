@@ -23,7 +23,7 @@ from . import write as _write
 
 # Cloud marks some insert settings readonly for the connecting role, and the
 # driver's default is to raise on those. Dropping them instead lets one set of
-# insert settings work on Cloud and self-hosted alike; a dropped guard falls
+# insert settings work on Cloud and self-hosted alike; a dropped setting falls
 # back to the server default.
 clickhouse_connect.common.set_setting("invalid_setting_action", "drop")
 

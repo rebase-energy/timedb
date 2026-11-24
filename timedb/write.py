@@ -41,9 +41,17 @@ RETENTION_TIERS``."""
 _VALID_RETENTIONS = RETENTION_TIERS  # backwards-compat alias for in-module use
 _DEFAULT_RETENTION = "forever"
 
-# ClickHouse's default partition-per-insert limit is too tight for multi-year
-# backfills across month × retention partitions.
-_CH_INSERT_SETTINGS = {"max_partitions_per_insert_block": 1000}
+# ClickHouse rejects an insert block that touches more than 100 partitions
+# (max_partitions_per_insert_block), and managed ClickHouse pins that limit, so
+# it cannot be raised from here. With async inserts on, the server also merges
+# concurrent inserts into one block, so one long-history write fails every
+# write batched with it. A write touching more than _BATCHED_PARTITION_LIMIT
+# partitions therefore skips the batching and goes in as consecutive pieces of
+# at most _MAX_PARTITIONS_PER_INSERT partitions: half the server limit, so a
+# piece still fits if the server refuses async_insert=0 and batches it anyway.
+_BATCHED_PARTITION_LIMIT = 12
+_MAX_PARTITIONS_PER_INSERT = 50
+_DIRECT_INSERT_SETTINGS = {"async_insert": 0}
 
 # Measured break-even for splitting the insert in half: below it, slice and
 # thread overhead exceeds the wire-time saving. Both halves share the one
@@ -74,12 +82,32 @@ def _validate_columns(df: pl.DataFrame) -> None:
                 raise ValueError(f"{col!r} must be timezone-aware.")
 
 
+def _split_for_partition_limit(values: pl.DataFrame) -> list[pl.DataFrame] | None:
+    """``None`` for a write touching at most ``_BATCHED_PARTITION_LIMIT``
+    partitions; otherwise its rows as pieces of at most
+    ``_MAX_PARTITIONS_PER_INSERT`` partitions each, oldest months first.
+
+    A partition is ``(retention, UTC month of valid_time)``, as in the
+    ``series_values`` DDL.
+    """
+    utc = pl.col("valid_time").dt.convert_time_zone("UTC")
+    month = (utc.dt.year() * 12 + utc.dt.month()).alias("_month")
+    partitions = values.select("retention", month).unique()
+    if partitions.height <= _BATCHED_PARTITION_LIMIT:
+        return None
+    pieces = partitions.sort("_month", "retention").with_columns(
+        (pl.int_range(pl.len()) // _MAX_PARTITIONS_PER_INSERT).alias("_piece")
+    )
+    keyed = values.with_columns(month).join(pieces, on=["retention", "_month"]).sort("_piece")
+    return [piece.drop("_month", "_piece") for piece in keyed.partition_by("_piece", maintain_order=True)]
+
+
 def _insert_arrow_parallel(
     ch_client,
     table: str,
     arrow: pa.Table,
     *,
-    settings: dict,
+    settings: dict | None,
 ) -> None:
     """Insert a large Arrow batch as two concurrent halves on one CH client.
 
@@ -91,8 +119,7 @@ def _insert_arrow_parallel(
 
     Two parallel inserts produce two parts instead of one, which CH merges in
     the background; at the row counts we hit (one batch per write) this stays
-    well within the part budget. ``max_partitions_per_insert_block``
-    is applied to each half independently.
+    well within the part budget.
     """
     if arrow.num_rows < _PARALLEL_INSERT_THRESHOLD:
         ch_client.insert_arrow(table, arrow, settings=settings)
@@ -108,8 +135,14 @@ def _insert_arrow_parallel(
         fb.result()
 
 
-def _run_inserts(ch_client, values_arrow: pa.Table, rs_arrow: pa.Table) -> None:
+def _run_inserts(ch_client, values_arrows: list[pa.Table], rs_arrow: pa.Table, *, direct: bool = False) -> None:
     """Insert ``series_values`` and ``run_series`` concurrently on one CH client.
+
+    ``values_arrows`` is the whole batch as one table, or the pieces of a
+    long-history write (``direct=True``, see :func:`_split_for_partition_limit`).
+    Pieces go in one after another with async inserts off: sent concurrently,
+    the server could merge them back into one block over the partition limit.
+    A failure leaves the pieces already inserted in place.
 
     Every insert pays a fixed per-insert commit latency (~135 ms on ClickHouse
     Cloud, where each part is committed to object storage before the ack), so
@@ -124,15 +157,17 @@ def _run_inserts(ch_client, values_arrow: pa.Table, rs_arrow: pa.Table) -> None:
     past the write call would leave its outcome unknown to the caller.
     The first error is re-raised, values lane first.
     """
-    n_values, n_rs = values_arrow.num_rows, rs_arrow.num_rows
+    n_values, n_rs = sum(t.num_rows for t in values_arrows), rs_arrow.num_rows
+    values_settings = _DIRECT_INSERT_SETTINGS if direct else None
 
     def _values() -> None:
         with profiling._phase(profiling.PHASE_WRITE_SERIES_VALUES_INSERT):
-            _insert_arrow_parallel(ch_client, "series_values", values_arrow, settings=_CH_INSERT_SETTINGS)
+            for values_arrow in values_arrows:
+                _insert_arrow_parallel(ch_client, "series_values", values_arrow, settings=values_settings)
 
     def _run_series() -> None:
         with profiling._phase(profiling.PHASE_WRITE_RUN_SERIES_INSERT):
-            ch_client.insert_arrow("run_series", rs_arrow, settings=_CH_INSERT_SETTINGS)
+            ch_client.insert_arrow("run_series", rs_arrow)
 
     if not n_rs:
         if n_values:
@@ -306,6 +341,10 @@ def write(
     values insert can leave ``run_series`` rows for a run whose data never
     landed, and vice versa. Either case is detectable by ``run_id``.
 
+    A long-history write is split into consecutive inserts that each stay
+    under ClickHouse's partitions-per-insert limit (see
+    :func:`_split_for_partition_limit`); if one fails, the earlier ones stay.
+
     When ``skip_unchanged`` is set, rows whose latest stored
     ``(value, annotation, changed_by)`` already matches are dropped before the
     insert (one bounded read-back). ``unchanged_scope`` picks the comparison key:
@@ -415,17 +454,19 @@ def write(
             skipped = before - pl_df.height
 
     values_cols = [c for c in _SERIES_VALUES_COLUMNS if c in pl_df.columns]
+    values = pl_df.select(values_cols)
+    pieces = _split_for_partition_limit(values)
     # rechunk() is required, not an optimization: the insert path needs a
     # single-chunk Arrow table, or per-chunk framing and compression resets
     # dominate the insert.
-    values_arrow = pl_df.select(values_cols).rechunk().to_arrow()
+    values_arrows = [piece.rechunk().to_arrow() for piece in (pieces if pieces is not None else [values])]
     rs_arrow = pl_df.select(["series_id", "run_id"]).unique().rechunk().to_arrow()
 
     if _prof:
         profiling._record(profiling.PHASE_WRITE_NORMALIZE, time.perf_counter() - _t_norm)
 
-    if values_arrow.num_rows > 0 or rs_arrow.num_rows > 0:
-        _run_inserts(ch_client, values_arrow, rs_arrow)
+    if pl_df.height > 0 or rs_arrow.num_rows > 0:
+        _run_inserts(ch_client, values_arrows, rs_arrow, direct=pieces is not None)
 
     if _prof:
         profiling._record(profiling.PHASE_WRITE_TOTAL, time.perf_counter() - _t_total)
