@@ -350,3 +350,70 @@ def test_fleet_aggregates(td):
     assert (b1["count"], b1["min"], b1["max"], b1["first"], b1["last"]) == (3, 0.0, 2.0, 0.0, 2.0)
     assert b1["mean"] == pytest.approx(1.0)
     assert stats[2][0]["count"] == 2
+
+
+# ---------------------------------------------------------------------------
+# first / last valid_time
+# ---------------------------------------------------------------------------
+
+
+def _points(series_id: int, *times: datetime) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "series_id": [series_id] * len(times),
+            "valid_time": pl.Series(times, dtype=pl.Datetime("us", "UTC")),
+            "value": [1.0] * len(times),
+        }
+    )
+
+
+def test_first_and_last_valid_time_of_a_live_series(td):
+    from timedb import read as tread
+
+    td.write(_flat_df(series_id=1, n=4), retention="forever", knowledge_time=KT_1)
+    assert tread.last_valid_time(td._ch, [1]) == BASE_VT + timedelta(hours=3)
+    assert tread.first_valid_time(td._ch, [1]) == BASE_VT
+
+
+def test_last_valid_time_of_a_series_gone_quiet(td):
+    """Nothing in the recent months: the second, older search finds it."""
+    from timedb import read as tread
+
+    old = BASE_VT - timedelta(days=400)
+    td.write(_points(1, old, old + timedelta(days=40), old + timedelta(days=90)), retention="forever")
+    assert tread.last_valid_time(td._ch, [1]) == old + timedelta(days=90)
+    assert tread.first_valid_time(td._ch, [1]) == old
+
+
+def test_last_valid_time_ahead_of_now(td):
+    """A forecast's newest point lies in the future."""
+    from timedb import read as tread
+
+    ahead = BASE_VT + timedelta(days=30)
+    td.write(_points(1, BASE_VT - timedelta(days=200), BASE_VT, ahead), retention="forever")
+    assert tread.last_valid_time(td._ch, [1]) == ahead
+    assert tread.first_valid_time(td._ch, [1]) == BASE_VT - timedelta(days=200)
+
+
+def test_first_and_last_valid_time_span_several_series(td):
+    """The columns of one series type are separate series: the edges are the
+    oldest and newest across them, whichever lookup path is taken."""
+    from timedb import read as tread
+
+    td.write(_points(1, BASE_VT - timedelta(days=300), BASE_VT - timedelta(days=100)), retention="forever")
+    td.write(_points(2, BASE_VT - timedelta(days=50), BASE_VT), retention="forever")
+    td.write(_points(3, BASE_VT - timedelta(days=500)), retention="forever")
+    # Series 4 has no rows.
+    for ids in ([1, 2, 3, 4], [1, 2, 3, *range(100, 100 + tread._MAX_EDGE_SERIES)]):
+        assert tread.last_valid_time(td._ch, ids) == BASE_VT
+        assert tread.first_valid_time(td._ch, ids) == BASE_VT - timedelta(days=500)
+    # Only quiet series: the older search, across both of them.
+    assert tread.last_valid_time(td._ch, [1, 3]) == BASE_VT - timedelta(days=100)
+
+
+def test_first_and_last_valid_time_of_an_empty_series_are_none(td):
+    from timedb import read as tread
+
+    td.write(_flat_df(series_id=1, n=2), retention="forever", knowledge_time=KT_1)
+    assert tread.last_valid_time(td._ch, [99]) is None
+    assert tread.first_valid_time(td._ch, [99]) is None

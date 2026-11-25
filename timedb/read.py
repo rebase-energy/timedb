@@ -48,10 +48,11 @@ RELATIVE_READ_COLUMNS: tuple[str, ...] = ("series_id", "valid_time", "value")
 
 
 def valid_time_range(ch_client, series_ids: Sequence[int]) -> tuple[datetime, datetime] | None:
-    """Overall ``[min, max]`` valid_time across ``series_ids`` — one cheap
-    aggregate, for callers that need the series extent without reading rows
-    (e.g. to default a read window to "the last week of data"). ``None``
-    when the series hold no rows."""
+    """Overall ``[min, max]`` valid_time across ``series_ids`` in one
+    aggregate. It reads every row of those series, so a caller that needs one
+    end (e.g. to default a read window to "the last week of data") should use
+    :func:`last_valid_time` or :func:`first_valid_time` instead. ``None`` when
+    the series hold no rows."""
     if not series_ids:
         return None
     rows = ch_client.query(
@@ -69,6 +70,89 @@ def valid_time_range(ch_client, series_ids: Sequence[int]) -> tuple[datetime, da
     if hi.tzinfo is None:
         hi = hi.replace(tzinfo=UTC)
     return lo, hi
+
+
+# The newest point of a series that still receives data is recent, so the
+# last-point lookup tries this far back first: that reads only the newest
+# months' parts. Only a series gone quiet pays for a second search through
+# everything older.
+_RECENT = timedelta(days=35)
+# The edge lookups read one series at a time (a single series is what lets
+# ClickHouse follow the sort key); a wider set takes one aggregate instead.
+_MAX_EDGE_SERIES = 16
+# One index granule: plenty for the single row each edge read returns, and it
+# keeps a read from pulling a default-sized block out of every part.
+_EDGE_READ_SETTINGS = {"max_block_size": 8192}
+
+
+def _edge_valid_time(
+    ch_client,
+    series_ids: Sequence[int],
+    *,
+    newest: bool,
+    start_valid: datetime | None = None,
+    end_valid: datetime | None = None,
+) -> datetime | None:
+    """The newest (or oldest) valid_time across ``series_ids`` within
+    ``[start_valid, end_valid)``; ``None`` when no row falls there.
+
+    Read as the first row along the sort key, one series at a time, so a part
+    gives up one granule rather than every row of the series, which is what
+    ``min``/``max`` read. The window prunes whole months.
+    """
+    ids = [int(i) for i in series_ids]
+    conds: list[str] = []
+    params: dict = {}
+    if start_valid is not None:
+        conds.append("valid_time >= {start_valid:DateTime64(6, 'UTC')}")
+        params["start_valid"] = start_valid
+    if end_valid is not None:
+        conds.append("valid_time < {end_valid:DateTime64(6, 'UTC')}")
+        params["end_valid"] = end_valid
+    window = "".join(f" AND {cond}" for cond in conds)
+    if len(ids) > _MAX_EDGE_SERIES:
+        aggregate = "maxOrNull" if newest else "minOrNull"
+        sql = (
+            f"SELECT {aggregate}(valid_time) FROM series_values WHERE series_id IN {{series_ids:Array(UInt64)}}{window}"
+        )
+        values = ch_client.query(sql, parameters={**params, "series_ids": ids}).result_rows[0]
+    else:
+        order = "DESC" if newest else "ASC"
+        edges = ", ".join(
+            f"(SELECT valid_time FROM series_values WHERE series_id = {{s{n}:UInt64}}{window} "
+            f"ORDER BY series_id {order}, valid_time {order} LIMIT 1)"
+            for n in range(len(ids))
+        )
+        params.update({f"s{n}": sid for n, sid in enumerate(ids)})
+        values = ch_client.query(f"SELECT {edges}", parameters=params, settings=_EDGE_READ_SETTINGS).result_rows[0]
+    found = [value for value in values if value is not None]
+    if not found:
+        return None
+    edge = max(found) if newest else min(found)
+    # clickhouse-connect returns naive datetimes for DateTime64(…,'UTC').
+    return edge.replace(tzinfo=UTC) if edge.tzinfo is None else edge
+
+
+def last_valid_time(ch_client, series_ids: Sequence[int], *, now: datetime | None = None) -> datetime | None:
+    """The newest valid_time across ``series_ids``; ``None`` when they hold no
+    rows. Looks through the last ``_RECENT`` first, and anything ahead of now
+    (forecasts), then through everything older only if nothing was there."""
+    if not series_ids:
+        return None
+    cutoff = (now or datetime.now(UTC)) - _RECENT
+    recent = _edge_valid_time(ch_client, series_ids, newest=True, start_valid=cutoff)
+    if recent is not None:
+        return recent
+    return _edge_valid_time(ch_client, series_ids, newest=True, end_valid=cutoff)
+
+
+def first_valid_time(ch_client, series_ids: Sequence[int]) -> datetime | None:
+    """The oldest valid_time across ``series_ids``; ``None`` when they hold no
+    rows. Nothing says which month a series starts in, so this looks in every
+    part that may hold it: ask only when the answer is needed."""
+    if not series_ids:
+        return None
+    return _edge_valid_time(ch_client, series_ids, newest=False)
 
 
 def resolved_stats(
