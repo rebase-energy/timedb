@@ -308,6 +308,33 @@ def test_bucketed_read_skips_retracted_values(td):
     assert bucketed["value"].to_list() == pytest.approx([11.0])
 
 
+def test_bucketed_read_takes_the_latest_version_from_every_part(td):
+    """The version-resolving bucketed read aggregates in sort order. Versions
+    of one valid_time written at different times sit in different parts until
+    a merge, and the newest must still win, for every series and bucket."""
+    for series_id in (1, 2):
+        td.write(_flat_df(series_id=series_id, n=48), retention="medium", knowledge_time=KT_1)
+    # A newer version of every other point of series 1, in its own write.
+    newer = _flat_df(series_id=1, n=48).filter(pl.int_range(pl.len()) % 2 == 0).with_columns(pl.col("value") + 1000)
+    td.write(newer, retention="medium", knowledge_time=KT_2)
+
+    six_hours = 6 * 3_600 * 1_000_000
+    got = td.read(series_ids=[1, 2], retention="medium", bucket_us=six_hours, bucket_dedup=True)
+    got = got.sort("series_id", "valid_time")
+    # The exact read is the reference for "latest version"; average it the same way.
+    expected = (
+        td.read(series_ids=[1, 2], retention="medium")
+        .group_by("series_id", pl.col("valid_time").dt.truncate("6h"))
+        .agg(pl.col("value").mean())
+        .sort("series_id", "valid_time")
+    )
+    assert got.height == 16
+    assert got["valid_time"].to_list() == expected["valid_time"].to_list()
+    assert got["value"].to_list() == pytest.approx(expected["value"].to_list())
+    # Series 1 really was read through its newer versions.
+    assert got.filter(pl.col("series_id") == 1)["value"].min() > 400
+
+
 def test_fleet_aggregates(td):
     """series_extents / latest_points / bucketed_stats answer for many series
     in one query each, honour the knowledge bound, and skip retractions."""
