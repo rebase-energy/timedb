@@ -102,6 +102,46 @@ def _split_for_partition_limit(values: pl.DataFrame) -> list[pl.DataFrame] | Non
     return [piece.drop("_month", "_piece") for piece in keyed.partition_by("_piece", maintain_order=True)]
 
 
+# What the socket raises when the other end has closed it. ``http.client``'s
+# RemoteDisconnected ("Remote end closed connection without response") is a
+# ConnectionResetError.
+_REMOTE_CLOSE = (ConnectionResetError, BrokenPipeError)
+
+
+def _closed_by_server(exc: BaseException | None) -> bool:
+    """Whether ``exc`` came from a connection the server had closed, looking
+    down the chain of what caused it (clickhouse-connect wraps urllib3's error,
+    which wraps the socket's)."""
+    for _ in range(8):
+        if exc is None:
+            return False
+        if isinstance(exc, _REMOTE_CLOSE):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _insert_arrow(ch_client, table: str, arrow: pa.Table, *, settings: dict | None = None) -> None:
+    """One Arrow insert, sent again once when ClickHouse had closed the
+    connection it went out on.
+
+    The client keeps HTTP connections open between requests, and the server
+    closes the ones that sit idle; a request that picks one up just as it
+    closes fails with nothing processed. clickhouse-connect resends such a
+    request itself, but only when the body is ``bytes`` or ``str``, and an
+    Arrow insert's body is a pyarrow ``Buffer``, so the failure comes straight
+    back. We still hold the table, so we send it again: the same call the
+    writer of the data would make on seeing the error. Anything else, and a
+    second failure, is raised as it is.
+    """
+    try:
+        ch_client.insert_arrow(table, arrow, settings=settings)
+    except Exception as exc:
+        if not _closed_by_server(exc):
+            raise
+        ch_client.insert_arrow(table, arrow, settings=settings)
+
+
 def _insert_arrow_parallel(
     ch_client,
     table: str,
@@ -122,15 +162,15 @@ def _insert_arrow_parallel(
     well within the part budget.
     """
     if arrow.num_rows < _PARALLEL_INSERT_THRESHOLD:
-        ch_client.insert_arrow(table, arrow, settings=settings)
+        _insert_arrow(ch_client, table, arrow, settings=settings)
         return
 
     half = arrow.num_rows // 2
     a = arrow.slice(0, half)
     b = arrow.slice(half, arrow.num_rows - half)
     with ThreadPoolExecutor(max_workers=2) as ex:
-        fa = ex.submit(ch_client.insert_arrow, table, a, settings=settings)
-        fb = ex.submit(ch_client.insert_arrow, table, b, settings=settings)
+        fa = ex.submit(_insert_arrow, ch_client, table, a, settings=settings)
+        fb = ex.submit(_insert_arrow, ch_client, table, b, settings=settings)
         fa.result()
         fb.result()
 
@@ -167,7 +207,7 @@ def _run_inserts(ch_client, values_arrows: list[pa.Table], rs_arrow: pa.Table, *
 
     def _run_series() -> None:
         with profiling._phase(profiling.PHASE_WRITE_RUN_SERIES_INSERT):
-            ch_client.insert_arrow("run_series", rs_arrow)
+            _insert_arrow(ch_client, "run_series", rs_arrow)
 
     if not n_rs:
         if n_values:
