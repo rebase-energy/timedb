@@ -609,6 +609,7 @@ def _read_relative_sql(
     start_valid: datetime | None,
     end_valid: datetime | None,
     meta_source: PgEngineMeta | None = None,
+    observed_as_is: bool = False,
 ) -> pa.Table:
     where, params = _where(
         series_ids=series_ids,
@@ -628,6 +629,30 @@ def _read_relative_sql(
             "start_window": start_window,
         }
     )
+    if observed_as_is:
+        # A value never known before its own valid time is an observation, not
+        # a forecast: no cutoff ahead of it can hold it, so it is returned as
+        # it stands. A value that was forecast, but only after the cutoff, is
+        # left out. This reads every version of the window, not only those
+        # before the cutoff.
+        cutoff = (
+            "addSeconds(toStartOfInterval(valid_time, toIntervalSecond({window_secs:Int64}), "
+            "{start_window:DateTime64(6, 'UTC')}), {offset_secs:Int64})"
+        )
+        sql = f"""
+        {cte}
+        SELECT series_id, valid_time,
+            if(countIf(knowledge_time <= {cutoff}) > 0,
+               argMaxIf(value, (knowledge_time, change_time), knowledge_time <= {cutoff}),
+               argMax(value, (knowledge_time, change_time))) AS value
+        FROM series_values
+        {where}
+        GROUP BY series_id, valid_time
+        HAVING countIf(knowledge_time <= {cutoff}) > 0 OR min(knowledge_time) >= valid_time
+        ORDER BY series_id, valid_time
+        SETTINGS optimize_aggregation_in_order = 1
+        """
+        return _fetch(ch_client, sql, params, ["series_id", "valid_time", "value"])
     sql = f"""
     {cte}
     SELECT series_id, valid_time, argMax(value, (knowledge_time, change_time)) AS value
@@ -721,6 +746,7 @@ def read_relative(
     days_ahead: int | None = None,
     time_of_day: dt_time | None = None,
     meta_source: PgEngineMeta | None = None,
+    observed_as_is: bool = False,
 ) -> pl.DataFrame:
     using_daily = days_ahead is not None or time_of_day is not None
     using_explicit = window_length is not None or issue_offset is not None
@@ -764,6 +790,7 @@ def read_relative(
         start_valid=start_valid,
         end_valid=end_valid,
         meta_source=meta_source,
+        observed_as_is=observed_as_is,
     )
 
     _t = _time.perf_counter() if _prof else 0.0

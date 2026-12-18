@@ -110,9 +110,7 @@ class TimeDBClient:
         if not ids:
             return
         for table in _CH_TABLES:
-            self._ch.command(
-                f"DELETE FROM {table} WHERE series_id IN {{ids:Array(UInt64)}}", parameters={"ids": ids}
-            )
+            self._ch.command(f"DELETE FROM {table} WHERE series_id IN {{ids:Array(UInt64)}}", parameters={"ids": ids})
 
     def write(
         self,
@@ -230,6 +228,7 @@ class TimeDBClient:
         days_ahead: int | None = None,
         time_of_day: dt_time | None = None,
         meta_source: _read.PgEngineMeta | None = None,
+        observed_as_is: bool = False,
     ) -> pl.DataFrame:
         """Per-window cutoff read: for each window, the latest forecast
         issued at or before that window's cutoff.
@@ -249,6 +248,10 @@ class TimeDBClient:
         ``start_valid`` / ``end_valid`` bound the returned range,
         ``retention`` prunes partitions, and ``meta_source`` behaves as in
         :meth:`read`. All datetimes must be timezone-aware.
+
+        ``observed_as_is`` keeps values that were never known before their
+        own valid time (observations) whatever the cutoff, so a measured
+        series read beside a forecast is not blanked by it.
         """
         return _read.read_relative(
             self._ch,
@@ -262,6 +265,7 @@ class TimeDBClient:
             days_ahead=days_ahead,
             time_of_day=time_of_day,
             meta_source=meta_source,
+            observed_as_is=observed_as_is,
         )
 
     def read_run_series(
