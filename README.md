@@ -59,17 +59,15 @@ from datetime import datetime, timezone
 from timedb import TimeDBClient
 
 td = TimeDBClient()  # reads TIMEDB_CH_URL
-td.create()  # creates series_values + run_series tables
+td.create()          # creates series_values + run_series tables
 
 # 1. Write a forecast run for series_id=42, issued at 06:00.
 kt = datetime(2025, 1, 1, 6, tzinfo=timezone.utc)
-df = pl.DataFrame(
-    {
-        "series_id": [42] * 24,
-        "valid_time": [datetime(2025, 1, 1, h, tzinfo=timezone.utc) for h in range(24)],
-        "value": [100.0 + i * 2 for i in range(24)],
-    }
-)
+df = pl.DataFrame({
+    "series_id":  [42] * 24,
+    "valid_time": [datetime(2025, 1, 1, h, tzinfo=timezone.utc) for h in range(24)],
+    "value":      [100.0 + i * 2 for i in range(24)],
+})
 td.write(df, retention="medium", knowledge_time=kt)
 
 # 2. A later forecast revision — same valid_time window, higher knowledge_time.
